@@ -11,6 +11,10 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     #[serde(default, alias = "recent_machines")]
     pub machines: Vec<String>,
+    /// The machines shown fitted to the window's width, with the picture
+    /// panned vertically, instead of fitted whole.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fit_width: Vec<String>,
 }
 
 impl Config {
@@ -70,6 +74,22 @@ impl Config {
 
     pub fn forget(&mut self, machine: &str) {
         self.machines.retain(|m| m != machine);
+        self.set_fit_width(machine, false);
+    }
+
+    /// Whether `machine` is shown fitted to the window's width.
+    pub fn fits_width(&self, machine: &str) -> bool {
+        self.fit_width.iter().any(|m| m == machine)
+    }
+
+    /// Record whether `machine` is shown fitted to the window's width.
+    pub fn set_fit_width(&mut self, machine: &str, on: bool) {
+        let listed = self.fits_width(machine);
+        if on && !listed {
+            self.fit_width.push(machine.to_string());
+        } else if !on {
+            self.fit_width.retain(|m| m != machine);
+        }
     }
 
     /// Move `machine` to just before `target`, or just after it with
@@ -91,6 +111,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_width_is_kept_per_machine_and_forgotten_with_it() {
+        let mut c = Config::default();
+        c.remember("a");
+        c.set_fit_width("a", true);
+        c.set_fit_width("a", true);
+        assert_eq!(c.fit_width, vec!["a"]);
+        assert!(c.fits_width("a") && !c.fits_width("b"));
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(Config::parse(&text).unwrap().fit_width, vec!["a"]);
+        c.forget("a");
+        assert!(!c.fits_width("a"));
+    }
+
+    #[test]
+    fn old_configs_load_without_fit_width() {
+        let c = Config::parse("machines = [\"a\"]").unwrap();
+        assert!(c.fit_width.is_empty());
+    }
 
     #[test]
     fn remember_appends_new_machines_once() {

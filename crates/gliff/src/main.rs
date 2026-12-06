@@ -85,6 +85,16 @@ struct Cli {
     /// the GLIFF_VIDEO environment variable.
     #[arg(long, value_parser = ["gpu", "cpu"])]
     video: Option<String>,
+    /// How a mirrored screen is fitted to the window: `contain` shows the
+    /// whole screen, `width` fills the window's width and pans vertically
+    /// (scroll to pan, Shift+scroll scrolls the remote). Overrides the
+    /// per-machine setting kept by the Fit width button for every tab.
+    #[arg(long, value_parser = ["contain", "width"])]
+    fit: Option<String>,
+    /// Hotkey that toggles fitting the shown screen to the window's width.
+    /// Same forms as --release-hotkey.
+    #[arg(long, default_value = "ctrl+alt+w")]
+    fit_hotkey: String,
 }
 
 /// Everything the UI shares with its callbacks.
@@ -146,6 +156,18 @@ struct App {
     /// keyboard stays local until the pointer leaves, or the picture is
     /// clicked.
     released: Cell<bool>,
+    /// Toggles fitting the shown screen to the window's width.
+    fit_btn: gtk::ToggleButton,
+    /// The pointer's last position over the picture, in widget space.
+    pointer: Cell<(f64, f64)>,
+    /// How fast the picture pans while the pointer rests at its top or
+    /// bottom edge, in logical pixels per tick; 0 when it is not there.
+    edge_pan: Cell<f64>,
+    /// When the pointer reached the edge, so brushing past it on the way
+    /// to the header does not pan.
+    edge_since: Cell<Option<Instant>>,
+    /// The edge-pan timer is running.
+    edge_running: Cell<bool>,
     config_path: PathBuf,
     cli: Cli,
     keymap: keymap::Keymap,
@@ -196,6 +218,12 @@ struct Session {
     resize_scale: Cell<f64>,
     /// The output zoom last asked of the decoder; a new worker starts at 1.
     zoom: Cell<u32>,
+    /// The picture fills the window's width and pans vertically, instead
+    /// of showing the whole screen.
+    fit_width: Cell<bool>,
+    /// How far the picture is panned down, in logical pixels. Clamped to
+    /// what the window shows whenever it is used.
+    pan: Cell<f64>,
     /// The latest frame and its view, painted when the tab is shown.
     last_frame: RefCell<Option<(gdk::Texture, (u32, u32))>>,
     cursor: RefCell<Option<gdk::Cursor>>,
@@ -230,6 +258,8 @@ impl Session {
             resize_requested: Cell::new((0, 0)),
             resize_scale: Cell::new(0.0),
             zoom: Cell::new(1),
+            fit_width: Cell::new(false),
+            pan: Cell::new(0.0),
             last_frame: RefCell::new(None),
             cursor: RefCell::new(None),
             status: RefCell::new(String::new()),
@@ -339,6 +369,10 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         .icon_name("utilities-system-monitor-symbolic")
         .tooltip_text("Show stats")
         .build();
+    let fit_btn = gtk::ToggleButton::builder()
+        .label("Fit width")
+        .tooltip_text("Fill the window's width and scroll to pan; Shift+scroll scrolls the remote")
+        .build();
     let tabs = gtk::Box::builder().spacing(6).build();
     let tabs_scroller = gtk::ScrolledWindow::builder()
         .child(&tabs)
@@ -356,6 +390,7 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
     header.pack_start(&add_revealer);
     header.pack_end(&fullscreen_btn);
     header.pack_end(&stats_btn);
+    header.pack_end(&fit_btn);
 
     let stats = gtk::Label::builder()
         .halign(gtk::Align::Start)
@@ -422,6 +457,10 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         tracing::warn!(error = %e, "invalid --release-hotkey; shortcut release disabled");
         ReleaseHotkey::None
     });
+    let fit_hotkey = ReleaseHotkey::parse(&cli.fit_hotkey).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "invalid --fit-hotkey; fit toggle hotkey disabled");
+        ReleaseHotkey::None
+    });
     let ui = Rc::new(App {
         window: window.clone(),
         video: video.clone(),
@@ -451,12 +490,17 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
         view_scale: Cell::new(1.0),
         pressed_keys: RefCell::new(BTreeSet::new()),
         released: Cell::new(false),
+        fit_btn: fit_btn.clone(),
+        pointer: Cell::new((0.0, 0.0)),
+        edge_pan: Cell::new(0.0),
+        edge_since: Cell::new(None),
+        edge_running: Cell::new(false),
         config_path: Config::default_path(),
         cli: cli.clone(),
         keymap: keymap::watch(),
     });
 
-    install_input_handlers(&ui, &video, &window, hotkey);
+    install_input_handlers(&ui, &video, &window, hotkey, fit_hotkey);
     install_resize_handler(&ui);
     install_address_bar(&ui, &connect_btn);
     install_tab_drop(&ui);
@@ -472,6 +516,12 @@ fn build_ui(app: &adw::Application, cli: &Cli) {
                 window.unfullscreen();
             }
         });
+    }
+
+    // Fit-width toggle, remembered for the machine.
+    {
+        let ui = ui.clone();
+        fit_btn.connect_toggled(move |b| set_fit_width(&ui, b.is_active()));
     }
 
     let css = gtk::CssProvider::new();
@@ -1134,6 +1184,12 @@ fn select_tab(ui: &Rc<App>, name: &str) {
 /// Connect to `endpoint` in a new session and show it.
 fn open_session(ui: &Rc<App>, endpoint: Endpoint) {
     let s = Rc::new(Session::new(endpoint));
+    let saved = Config::load(&ui.config_path).fits_width(&s.name);
+    s.fit_width.set(match ui.cli.fit.as_deref() {
+        Some("width") => true,
+        Some(_) => false,
+        None => saved,
+    });
     ui.sessions.borrow_mut().push(s.clone());
     start_session(ui.clone(), s.clone());
     show_session(ui, &s);
@@ -1159,6 +1215,8 @@ fn show_session(ui: &Rc<App>, s: &Rc<Session>) {
         None => ui.frame.clear(),
     }
     ui.video.set_cursor(s.cursor.borrow().as_ref());
+    ui.fit_btn.set_active(s.fit_width.get());
+    apply_fit(ui);
     // A background session kept the size the window had when it was last
     // shown.
     request_resize(ui);
@@ -1176,6 +1234,8 @@ fn show_nothing(ui: &Rc<App>) {
     show_status(ui, "Not connected");
     ui.stats.set_text("");
     ui.frame.clear();
+    ui.frame.set_fit(paintable::Fit::Contain, 0.0);
+    ui.fit_btn.set_active(false);
     ui.video.set_cursor(None);
     refresh_tabs(ui);
     sync_capture(ui);
@@ -1841,6 +1901,124 @@ fn has_visible_shape(argb: &[u8]) -> bool {
     opaque && !uniform
 }
 
+/// Where `s`'s frame of `view` is drawn in the picture: whole, or filling
+/// the width and panned.
+fn session_layout(ui: &App, s: &Session, view: (u32, u32)) -> Option<paintable::Layout> {
+    let fit = if s.fit_width.get() {
+        paintable::Fit::Width
+    } else {
+        paintable::Fit::Contain
+    };
+    paintable::layout_fit(
+        view,
+        device_scale(ui),
+        ui.video.width() as f64,
+        ui.video.height() as f64,
+        fit,
+        s.pan.get(),
+    )
+}
+
+/// Give the paintable the shown session's fit and pan.
+fn apply_fit(ui: &App) {
+    match active(ui) {
+        Some(s) if s.fit_width.get() => ui.frame.set_fit(paintable::Fit::Width, s.pan.get()),
+        _ => ui.frame.set_fit(paintable::Fit::Contain, 0.0),
+    }
+}
+
+/// Fit the shown screen to the window's width, or the whole screen, and
+/// remember the choice for its machine.
+fn set_fit_width(ui: &Rc<App>, on: bool) {
+    let Some(s) = active(ui) else {
+        return;
+    };
+    if s.fit_width.replace(on) == on {
+        return;
+    }
+    if matches!(s.endpoint, Endpoint::Ssh(_)) {
+        let mut config = Config::load(&ui.config_path);
+        config.set_fit_width(&s.name, on);
+        save_config(ui, &config);
+    }
+    ui.fit_btn.set_active(on);
+    apply_fit(ui);
+    request_resize(ui);
+    request_zoom(ui);
+    show_hint(
+        ui,
+        if on {
+            "Fit width — scroll to pan, Shift+scroll scrolls the remote"
+        } else {
+            "Fit whole screen"
+        },
+    );
+}
+
+/// Pan the shown screen down by `delta` logical pixels (negative pans up).
+/// False when it is not fitted to the width or already at that end.
+fn pan_by(ui: &Rc<App>, delta: f64) -> bool {
+    let Some(s) = active(ui) else {
+        return false;
+    };
+    if !s.fit_width.get() {
+        return false;
+    }
+    let Some(l) = session_layout(ui, &s, s.stream_view.get()) else {
+        return false;
+    };
+    let pan = (l.pan + delta).clamp(0.0, l.max_pan);
+    if pan == l.pan {
+        return false;
+    }
+    s.pan.set(pan);
+    apply_fit(ui);
+    // The picture moved under a pointer that did not.
+    let (x, y) = ui.pointer.get();
+    let (rx, ry) = to_remote(ui, x, y);
+    send(ui, ClientMsg::PointerMotion { x: rx, y: ry });
+    true
+}
+
+/// Pan while the pointer rests at the top or bottom edge of the picture.
+fn update_edge_pan(ui: &Rc<App>, y: f64) {
+    const ZONE: f64 = 40.0;
+    const MAX_STEP: f64 = 24.0;
+    const DWELL: Duration = Duration::from_millis(250);
+    let height = ui.video.height() as f64;
+    let fit = active(ui).is_some_and(|s| s.fit_width.get());
+    let step = if !fit {
+        0.0
+    } else if y < ZONE {
+        -(ZONE - y) / ZONE * MAX_STEP
+    } else if y > height - ZONE {
+        (y - (height - ZONE)) / ZONE * MAX_STEP
+    } else {
+        0.0
+    };
+    ui.edge_pan.set(step.clamp(-MAX_STEP, MAX_STEP));
+    if step == 0.0 {
+        ui.edge_since.set(None);
+        return;
+    }
+    if ui.edge_since.get().is_none() {
+        ui.edge_since.set(Some(Instant::now()));
+    }
+    if ui.edge_running.replace(true) {
+        return;
+    }
+    let ui = ui.clone();
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let step = ui.edge_pan.get();
+        let waiting = ui.edge_since.get().is_some_and(|t| t.elapsed() < DWELL);
+        if step != 0.0 && (waiting || pan_by(&ui, step)) {
+            return glib::ControlFlow::Continue;
+        }
+        ui.edge_running.set(false);
+        glib::ControlFlow::Break
+    });
+}
+
 /// Map a widget-space point to the remote output's logical coordinates:
 /// invert the frame layout to view pixels, scale to physical stream pixels
 /// (a reduced-resolution stream is stretched to the view box), then divide
@@ -1855,8 +2033,7 @@ fn to_remote(ui: &App, x: f64, y: f64) -> (f64, f64) {
         return (0.0, 0.0);
     }
     let device = device_scale(ui);
-    let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
-    let Some(l) = paintable::layout((vw, vh), device, aw, ah) else {
+    let Some(l) = session_layout(ui, &s, (vw, vh)) else {
         return (0.0, 0.0);
     };
     let vx = (x - l.x) / l.factor * device;
@@ -2142,11 +2319,31 @@ fn scroll_delta(delta: f64, surface: bool) -> (f64, Option<i32>) {
     }
 }
 
+/// Scrolling pans the picture rather than the remote: it is fitted to the
+/// window's width, and Shift, which hands the scroll to the remote, is up.
+fn pans_locally(ui: &App, controller: &gtk::EventControllerScroll) -> bool {
+    active(ui).is_some_and(|s| s.fit_width.get())
+        && !controller
+            .current_event_state()
+            .contains(gdk::ModifierType::SHIFT_MASK)
+}
+
+/// Logical pixels to pan for a scroll of `delta`: surface deltas already
+/// are, and a wheel detent pans four times what it scrolls the remote.
+fn pan_delta(delta: f64, surface: bool) -> f64 {
+    if surface {
+        delta
+    } else {
+        scroll_delta(delta, false).0 * 4.0
+    }
+}
+
 fn install_input_handlers(
     ui: &Rc<App>,
     video: &gtk::Widget,
     window: &adw::ApplicationWindow,
     hotkey: ReleaseHotkey,
+    fit_hotkey: ReleaseHotkey,
 ) {
     video.set_focusable(true);
     video.set_can_focus(true);
@@ -2162,6 +2359,8 @@ fn install_input_handlers(
         let window = window.clone();
         let hotkey = hotkey.clone();
         let last_tap = last_tap.clone();
+        let fit_hotkey = fit_hotkey.clone();
+        let fit_last_tap: Rc<RefCell<Option<Instant>>> = Rc::new(RefCell::new(None));
         key.connect_key_pressed(move |controller, keyval, keycode, state| {
             let group = controller
                 .current_event()
@@ -2179,6 +2378,13 @@ fn install_input_handlers(
             if hotkey.matches(keyval, state, unshifted, &last_tap) {
                 release_pressed_keys(&ui);
                 release_capture(&ui, &window);
+                return glib::Propagation::Stop;
+            }
+            if fit_hotkey.matches(keyval, state, unshifted, &fit_last_tap) {
+                release_pressed_keys(&ui);
+                if let Some(s) = active(&ui) {
+                    set_fit_width(&ui, !s.fit_width.get());
+                }
                 return glib::Propagation::Stop;
             }
             let code = keycode.saturating_sub(8);
@@ -2220,6 +2426,8 @@ fn install_input_handlers(
     {
         let ui = ui.clone();
         motion.connect_motion(move |_, x, y| {
+            ui.pointer.set((x, y));
+            update_edge_pan(&ui, y);
             let (rx, ry) = to_remote(&ui, x, y);
             send(&ui, ClientMsg::PointerMotion { x: rx, y: ry });
         });
@@ -2227,7 +2435,8 @@ fn install_input_handlers(
     {
         let ui = ui.clone();
         let video = video.clone();
-        motion.connect_enter(move |_, _, _| {
+        motion.connect_enter(move |_, x, y| {
+            ui.pointer.set((x, y));
             if active(&ui).is_some()
                 && !ui.released.get()
                 && !address_bar_in_use(&ui.window, &ui.entry)
@@ -2240,6 +2449,8 @@ fn install_input_handlers(
         let ui = ui.clone();
         let window = window.clone();
         motion.connect_leave(move |_| {
+            ui.edge_pan.set(0.0);
+            ui.edge_since.set(None);
             // A deliberate release lasts only as long as the pointer rests on
             // the picture; leaving and coming back captures again.
             ui.released.set(false);
@@ -2297,6 +2508,12 @@ fn install_input_handlers(
         let ui = ui.clone();
         scroll.connect_scroll(move |controller, dx, dy| {
             let surface = controller.unit() == gdk::ScrollUnit::Surface;
+            if pans_locally(&ui, controller) {
+                if dy != 0.0 {
+                    pan_by(&ui, pan_delta(dy, surface));
+                }
+                return glib::Propagation::Stop;
+            }
             if dy != 0.0 {
                 send(
                     &ui,
@@ -2324,7 +2541,10 @@ fn install_input_handlers(
     }
     {
         let ui = ui.clone();
-        scroll.connect_scroll_end(move |_| {
+        scroll.connect_scroll_end(move |controller| {
+            if pans_locally(&ui, controller) {
+                return;
+            }
             for axis in [Axis::Vertical, Axis::Horizontal] {
                 send(
                     &ui,
@@ -2483,6 +2703,11 @@ fn install_resize_handler(ui: &Rc<App>) {
         let scale = device_scale(&ui);
         ui.frame.set_scale(scale);
         request_zoom(&ui);
+        if active(&ui).is_some_and(|s| s.fit_width.get()) {
+            // The screen's aspect, which sizes the request, arrives with
+            // the first stream; the gate in request_resize makes this cheap.
+            request_resize(&ui);
+        }
         let (w, h) = (
             ui.video.width() as f64 * scale,
             ui.video.height() as f64 * scale,
@@ -2516,9 +2741,7 @@ fn request_zoom(ui: &App) {
     if view == (0, 0) {
         view = s.stream_view.get();
     }
-    let device = device_scale(ui);
-    let (aw, ah) = (ui.video.width() as f64, ui.video.height() as f64);
-    let want = paintable::layout(view, device, aw, ah).map_or(1, |l| l.zoom());
+    let want = session_layout(ui, &s, view).map_or(1, |l| l.zoom());
     if want == s.zoom.get() {
         return;
     }
@@ -2529,6 +2752,26 @@ fn request_zoom(ui: &App) {
     }
 }
 
+/// The window size to report to the server. A mirrored screen is scaled down
+/// to fit inside it, so a screen fitted to the window's width reports a
+/// window as tall as the screen's aspect needs at that width: the stream
+/// then comes at the width shown, and is not shrunk to fit the height.
+/// Rounded up to 16 so a rounding of the view's size does not change it.
+fn resize_target(s: &Session, size: (u32, u32)) -> (u32, u32) {
+    if !s.fit_width.get() {
+        return size;
+    }
+    let (vw, vh) = match s.server_view.get() {
+        (0, _) | (_, 0) => s.stream_view.get(),
+        view => view,
+    };
+    if vw == 0 || vh == 0 {
+        return size;
+    }
+    let tall = (size.0 as f64 * vh as f64 / vw as f64).ceil() as u32;
+    (size.0, size.1.max((tall + 16).next_multiple_of(16)))
+}
+
 /// Send a Resize if the server's view does not already match the window.
 /// The gate compares the server's VIEW, not the stream: a stream the server
 /// chose to send at reduced resolution is not a size mismatch, and asking
@@ -2537,7 +2780,7 @@ fn request_resize(ui: &App) {
     let Some(s) = active(ui) else {
         return;
     };
-    let size = ui.view_size.get();
+    let size = resize_target(&s, ui.view_size.get());
     let scale = device_scale(ui);
     if size.0 < 64
         || size.1 < 64
@@ -2865,6 +3108,26 @@ mod tests {
         let tabs = Tabs::new(vec![a.clone()], true);
         tabs.shown.replace(Some(a.clone()));
         assert!(!tabs.may_read(&a, tabs.watch.generation()));
+    }
+
+    #[test]
+    fn fit_width_reports_a_window_as_tall_as_the_screen_needs() {
+        let s = Session::new(Endpoint::Tcp("127.0.0.1:9070".into()));
+        // Not fitted to the width, or no view yet: the window as it is.
+        assert_eq!(resize_target(&s, (1910, 1000)), (1910, 1000));
+        s.server_view.set((2160, 3840));
+        assert_eq!(resize_target(&s, (1910, 1000)), (1910, 1000));
+        s.fit_width.set(true);
+        let (w, h) = resize_target(&s, (1910, 1000));
+        assert_eq!(w, 1910);
+        assert!(h >= 3396 && h % 16 == 0 && h < 3396 + 48, "{h}");
+        // A view not yet in the config falls back to the painted frame.
+        s.server_view.set((0, 0));
+        s.stream_view.set((2160, 3840));
+        assert_eq!(resize_target(&s, (1910, 1000)).1, h);
+        // A landscape screen asks for a window as tall as it needs, 1075 + 16 rounded up.
+        s.server_view.set((3840, 2160));
+        assert_eq!(resize_target(&s, (1910, 1000)).1, 1104);
     }
 
     #[test]

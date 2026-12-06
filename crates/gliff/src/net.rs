@@ -33,7 +33,9 @@ use crate::keymap::{Keymap, FIRST_KEYMAP_WAIT};
 /// size, and the effective scale x1000.
 type Geometry = ((u32, u32), (u32, u32), u32);
 
-const MAX_STREAM: (u32, u32) = (3840, 2160);
+// Square, so a portrait 4K screen streams at its full 2160x3840; the server
+// still caps it at what its encoder can code.
+const MAX_STREAM: (u32, u32) = (3840, 3840);
 // Older protocol-v1 GPU servers ignore the advertised limits on their first
 // stream. Accept their bounded encoder maximum so they can reach the resize.
 const MAX_DECODE: (u32, u32) = (4096, 4096);

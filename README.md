@@ -81,6 +81,14 @@ disconnect. On a private screen the remote pointer is drawn into the picture
 and the local one is hidden; `--show-local-pointer` keeps the local pointer
 too, which moves with no delay while the remote one trails it.
 
+A tall mirrored screen, such as a portrait monitor, shrinks to a sliver when
+the whole of it is fitted into a landscape window. The **Fit width** button
+in the header (or `Ctrl+Alt+W`, see `--fit-hotkey`) instead scales it to the
+window's width and lets you pan vertically: scroll the wheel, or rest the
+pointer at the top or bottom edge. Shift+scroll still scrolls the remote.
+The choice is remembered for each machine in `~/.config/gliff/config.toml`;
+`--fit width` or `--fit contain` overrides it for every tab.
+
 A private screen is one more output of the remote's Hyprland session, not a
 separate session. Unlocking the lock screen through gliff unlocks the
 remote's own monitors as well, and connecting can turn those monitors back
